@@ -1,0 +1,13 @@
+# Compiled binaries
+pes
+test_objects
+test_tree
+
+# Object files
+*.o
+
+# PES repository (created during testing)
+.pes/
+
+
+
