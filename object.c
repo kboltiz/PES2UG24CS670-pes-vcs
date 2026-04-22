@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <openssl/evp.h>
+#include <errno.h>
 
 // ─── PROVIDED ────────────────────────────────────────────────────────────────
 
@@ -94,9 +95,99 @@ int object_exists(const ObjectID *id) {
 //
 // Returns 0 on success, -1 on error.
 int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out) {
-    // TODO: Implement
-    (void)type; (void)data; (void)len; (void)id_out;
-    return -1;
+    const char *type_str;
+    switch (type) {
+        case OBJ_BLOB: type_str = "blob"; break;
+        case OBJ_TREE: type_str = "tree"; break;
+        case OBJ_COMMIT: type_str = "commit"; break;
+        default: return -1;
+    }
+
+    char header[64];
+    int header_written = snprintf(header, sizeof(header), "%s %zu", type_str, len);
+    if (header_written < 0 || (size_t)header_written + 1 > sizeof(header)) return -1;
+    size_t header_len = (size_t)header_written + 1; // include '\0'
+
+    size_t object_len = header_len + len;
+    uint8_t *object_data = malloc(object_len);
+    if (!object_data) return -1;
+
+    memcpy(object_data, header, header_len);
+    if (len > 0) memcpy(object_data + header_len, data, len);
+
+    compute_hash(object_data, object_len, id_out);
+    if (object_exists(id_out)) {
+        free(object_data);
+        return 0;
+    }
+
+    char final_path[1024];
+    object_path(id_out, final_path, sizeof(final_path));
+
+    char shard_dir[1024];
+    snprintf(shard_dir, sizeof(shard_dir), "%s", final_path);
+    char *slash = strrchr(shard_dir, '/');
+    if (!slash) {
+        free(object_data);
+        return -1;
+    }
+    *slash = '\0';
+
+    if (mkdir(shard_dir, 0755) != 0 && errno != EEXIST) {
+        free(object_data);
+        return -1;
+    }
+
+    char tmp_path[1024];
+    int tmp_written = snprintf(tmp_path, sizeof(tmp_path), "%s/.tmp-XXXXXX", shard_dir);
+    if (tmp_written < 0 || tmp_written >= (int)sizeof(tmp_path)) {
+        free(object_data);
+        return -1;
+    }
+    int fd = mkstemp(tmp_path);
+    if (fd < 0) {
+        free(object_data);
+        return -1;
+    }
+
+    size_t written_total = 0;
+    while (written_total < object_len) {
+        ssize_t n = write(fd, object_data + written_total, object_len - written_total);
+        if (n <= 0) {
+            close(fd);
+            unlink(tmp_path);
+            free(object_data);
+            return -1;
+        }
+        written_total += (size_t)n;
+    }
+
+    if (fsync(fd) != 0) {
+        close(fd);
+        unlink(tmp_path);
+        free(object_data);
+        return -1;
+    }
+    if (close(fd) != 0) {
+        unlink(tmp_path);
+        free(object_data);
+        return -1;
+    }
+
+    if (rename(tmp_path, final_path) != 0) {
+        unlink(tmp_path);
+        free(object_data);
+        return -1;
+    }
+
+    int dfd = open(shard_dir, O_RDONLY | O_DIRECTORY);
+    if (dfd >= 0) {
+        fsync(dfd);
+        close(dfd);
+    }
+
+    free(object_data);
+    return 0;
 }
 
 // Read an object from the store.
@@ -122,7 +213,97 @@ int object_write(ObjectType type, const void *data, size_t len, ObjectID *id_out
 // The caller is responsible for calling free(*data_out).
 // Returns 0 on success, -1 on error (file not found, corrupt, etc.).
 int object_read(const ObjectID *id, ObjectType *type_out, void **data_out, size_t *len_out) {
-    // TODO: Implement
-    (void)id; (void)type_out; (void)data_out; (void)len_out;
-    return -1;
+    char path[1024];
+    object_path(id, path, sizeof(path));
+
+    FILE *f = fopen(path, "rb");
+    if (!f) return -1;
+
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        return -1;
+    }
+    long flen = ftell(f);
+    if (flen < 0) {
+        fclose(f);
+        return -1;
+    }
+    if (fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return -1;
+    }
+
+    size_t file_len = (size_t)flen;
+    uint8_t *file_data = malloc(file_len > 0 ? file_len : 1);
+    if (!file_data) {
+        fclose(f);
+        return -1;
+    }
+
+    if (file_len > 0 && fread(file_data, 1, file_len, f) != file_len) {
+        free(file_data);
+        fclose(f);
+        return -1;
+    }
+    fclose(f);
+
+    ObjectID computed;
+    compute_hash(file_data, file_len, &computed);
+    if (memcmp(computed.hash, id->hash, HASH_SIZE) != 0) {
+        free(file_data);
+        return -1;
+    }
+
+    const uint8_t *null_byte = memchr(file_data, '\0', file_len);
+    if (!null_byte) {
+        free(file_data);
+        return -1;
+    }
+
+    size_t header_len = (size_t)(null_byte - file_data);
+    const uint8_t *space = memchr(file_data, ' ', header_len);
+    if (!space) {
+        free(file_data);
+        return -1;
+    }
+
+    size_t type_len = (size_t)(space - file_data);
+    if (type_len == 4 && memcmp(file_data, "blob", 4) == 0) {
+        *type_out = OBJ_BLOB;
+    } else if (type_len == 4 && memcmp(file_data, "tree", 4) == 0) {
+        *type_out = OBJ_TREE;
+    } else if (type_len == 6 && memcmp(file_data, "commit", 6) == 0) {
+        *type_out = OBJ_COMMIT;
+    } else {
+        free(file_data);
+        return -1;
+    }
+
+    const char *size_str = (const char *)(space + 1);
+    char *endptr = NULL;
+    unsigned long long declared_size = strtoull(size_str, &endptr, 10);
+    if (endptr == size_str || (size_t)(endptr - (const char *)file_data) != header_len) {
+        free(file_data);
+        return -1;
+    }
+
+    size_t payload_len = file_len - (header_len + 1);
+    if (declared_size != payload_len) {
+        free(file_data);
+        return -1;
+    }
+
+    uint8_t *payload = malloc(payload_len + 1);
+    if (!payload) {
+        free(file_data);
+        return -1;
+    }
+    if (payload_len > 0) memcpy(payload, null_byte + 1, payload_len);
+    payload[payload_len] = '\0';
+
+    *data_out = payload;
+    *len_out = payload_len;
+
+    free(file_data);
+    return 0;
 }
